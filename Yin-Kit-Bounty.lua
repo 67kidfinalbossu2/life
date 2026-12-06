@@ -1,3 +1,5 @@
+-- Yin Auto Bounty | By Darling
+-- Self-contained native UI and reviewed original Kit engine.
 local sources={
 ["Scope"]=[=====[
 -- Ownership for imported features. No update loop and no automatic feature startup.
