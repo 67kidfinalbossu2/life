@@ -1,6 +1,221 @@
-local YIN_BUILD="YIN-A2D2-05"
+local YIN_BUILD="YIN-A2D2-08"
 print("[Yin Hub] "..YIN_BUILD)
 local sources={
+["ServerBrowser"]=[=====[
+return function(scope)
+ local api={Rows={},Busy=false,Status='Refresh to find high-bounty servers.',UpdatedAt=-math.huge,Found=0};local destroyed=false;local pending;local listeners={};local visited={};local retryAt=0
+ local rs=game:GetService('ReplicatedStorage')
+ local function emit()for fn in pairs(listeners)do pcall(fn)end end
+ local function finite(n)return type(n)=='number'and n==n and n>=0 and n<math.huge end
+ local function read(browser,page,active,deadline)
+  if pending then return nil,'Server service is still responding.'end
+  local token={};pending=token
+  token.Thread=scope.Task.spawn(function()token.OK,token.Result=pcall(browser.InvokeServer,browser,page);token.Done=true;if pending==token then pending=nil end end)
+  local began=os.clock()
+  while not token.Done and not destroyed and active()and os.clock()<deadline and os.clock()-began<6 do scope.Task.wait(.1)end
+  if token.Done then
+   if token.OK and type(token.Result)=='table'then return token.Result end
+   return nil,token.OK and'Bounty server data is unavailable.'or'Server scan failed. Please refresh.'
+  end
+  local cancelled=token.Thread and pcall(scope.Task.cancel,token.Thread)
+  if cancelled and pending==token then pending=nil end
+  retryAt=os.clock()+3
+  return nil,'Server request timed out. Please refresh.'
+ end
+ function api.OnChanged(fn)listeners[fn]=true;return function()listeners[fn]=nil end end
+ function api.Candidates()
+  local out={};if os.clock()-api.UpdatedAt>45 then return out end
+  for _,row in ipairs(api.Rows)do if not visited[row.Id]or os.clock()-visited[row.Id]>1800 then out[#out+1]=table.clone(row)end end
+  return out
+ end
+ function api.MarkVisited(id)visited[id]=os.clock()end
+ function api.Find(id)for _,row in ipairs(api.Candidates())do if row.Id==id then return row end end end
+ function api.Scan(active)
+  active=active or function()return true end
+  if destroyed then return{}end
+  if api.Busy then
+   local began=os.clock();while api.Busy and not destroyed and active()and os.clock()-began<25 do scope.Task.wait(.1)end
+   return api.Candidates()
+  end
+  if pending or os.clock()<retryAt then api.Status='Server service is still responding.';emit();return api.Candidates()end
+  local browser=rs:FindFirstChild('__ServerBrowser')
+  if not browser or not browser:IsA('RemoteFunction')then api.Status='Bounty server data is unavailable.';emit();return api.Candidates()end
+  api.Busy=true;api.Error=nil;api.Found=0;local rows,seen={},{};local deadline=os.clock()+25;local scanError
+  local ok,why=pcall(function()
+   for page=1,100 do
+    if destroyed or not active()or os.clock()>=deadline then break end
+    api.Status='Scanning server pages';api.Page=page;emit()
+    local data,reason=read(browser,page,active,deadline);if not data then scanError=reason;break end
+    local entries=data.Servers or data.servers or data.data or data
+    if type(entries)=='table'then for key,info in pairs(entries)do if type(info)=='table'then
+     local id=info.Job or info.JobId or info.id or info.ID or key;local bounty=tonumber(info.Bounty or info.bounty)
+     local count=tonumber(info.Count or info.playing or info.PlayerCount);if not count and type(info.Players)=='table'then count=#info.Players end
+     local capacity=tonumber(info.Capacity or info.MaxPlayers or info.maxPlayers)
+     local eligibleCount=count==nil or(finite(count)and count>0 and count%1==0)
+     local eligibleCapacity=capacity==nil or(finite(capacity)and capacity>0 and(not count or count<capacity))
+     if type(id)=='string'and id~=''and #id<=128 and id~=game.JobId and finite(bounty)and bounty>0 and eligibleCount and eligibleCapacity then
+      local row=seen[id]
+      if not row then row={Id=id};seen[id]=row;rows[#rows+1]=row end
+      row.Bounty=bounty;row.Count=count;row.Capacity=capacity;row.Region=tostring(info.Region or info.region or'?'):sub(1,64)
+     end
+    end end end
+    api.Found=#rows;scope.Task.wait(.03)
+   end
+  end)
+  if not ok then scanError='Server scan failed. Please refresh.';api.Error=tostring(why):sub(1,180)end
+  if not destroyed and active()then
+   table.sort(rows,function(a,b)if a.Bounty~=b.Bounty then return a.Bounty>b.Bounty end;if(a.Count or 0)~=(b.Count or 0)then return(a.Count or 0)>(b.Count or 0)end;return a.Id<b.Id end)
+   while #rows>200 do table.remove(rows)end
+   api.Rows=rows;api.UpdatedAt=os.clock();api.Status=scanError or(#rows>0 and'Servers sorted by reported bounty.'or'No eligible bounty servers found.')
+  end
+  api.Busy=false;api.Page=nil;emit();return api.Candidates()
+ end
+ function api.ForHop(active)
+  local rows=api.Candidates();if #rows>0 then return rows end
+  if os.clock()-api.UpdatedAt<5 then return{}end
+  return api.Scan(active)
+ end
+ function api.Refresh()if not destroyed and not api.Busy then scope.Task.spawn(api.Scan)end end
+ function api.Destroy()destroyed=true;api.Busy=false;table.clear(listeners);table.clear(api.Rows)end
+ scope.Hooks[#scope.Hooks+1]=api.Destroy
+ return api
+end
+]=====],
+["ServerBrowserUI"]=[=====[
+return function(scope,parent,service,adapter,locale,onResize)
+ local U=UDim2.fromOffset;local C=Color3.fromRGB;local api={Width=874,Height=190,Active=false};local rows={};local destroyed=false
+ local function t(s)return locale and locale.T(s)or s end
+ local function new(kind,host,props)local o=scope:New(kind,host);for k,v in pairs(props)do o[k]=v end;return o end
+ local function label(host,name,value,size)
+  return new('TextLabel',host,{Name=name,Text=value,BackgroundTransparency=1,TextSize=size,FontFace=Font.new('rbxasset://fonts/families/Roboto.json'),TextColor3=C(233,233,233),TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd})
+ end
+ local status
+ local function button(host,name,value,callback)
+  local b=new('TextButton',host,{Name=name,Text='',BackgroundColor3=C(24,24,24),BorderSizePixel=0,AutoButtonColor=false})
+  new('UICorner',b,{CornerRadius=UDim.new(0,14)});new('UIStroke',b,{Color=C(75,75,75),Transparency=.4,ApplyStrokeMode=Enum.ApplyStrokeMode.Border})
+  local l=label(b,'Title',value,17);l.Size=UDim2.fromScale(1,1);l.TextXAlignment=Enum.TextXAlignment.Center
+  scope:Connect(b.Activated,function()if destroyed then return end;local ok,why=pcall(callback);if not ok then status.Text=tostring(why)end end)
+  return b,l
+ end
+ status=label(parent,'ServerStatus','',17);status.TextColor3=C(155,155,155)
+ local refresh,refreshLabel=button(parent,'RefreshServers',t('Refresh'),function()if service then service.Refresh()end end)
+ local best,bestLabel=button(parent,'JoinBestServer',t('Join Best'),function()local list=service and service.Candidates()or{};assert(list[1],t('Refresh the server list before joining.'));adapter.JoinServer(list[1].Id)end)
+ local function compact(n)if n>=1000000 then return string.format('%.2fM',n/1000000)elseif n>=1000 then return string.format('%.1fK',n/1000)end;return tostring(math.floor(n))end
+ function api.Layout(width)
+  api.Width=width;local phone=width<500
+  refresh.Position=U(0,0);refresh.Size=U((width-12)/2,48);best.Position=U((width+12)/2,0);best.Size=refresh.Size
+  status.Position=U(0,62);status.Size=U(width,phone and 58 or 40);status.TextWrapped=true;status.TextSize=phone and 14 or 17
+  local base=phone and 134 or 118;local height=phone and 128 or 94
+  for i,row in ipairs(rows)do
+   row.Root.Position=U(0,base+(i-1)*(height+10));row.Root.Size=U(width,height)
+   row.Title.Position=U(18,12);row.Title.Size=U(width-110,28);row.Title.TextSize=phone and 17 or 22
+   row.Detail.Position=U(18,44);row.Detail.Size=U(width-36,24);row.Detail.TextSize=phone and 12 or 15
+   row.Join.Position=U(width-92,12);row.Join.Size=U(76,36)
+   row.Job.Position=U(18,phone and 86 or 69);row.Job.Size=U(width-36,20);row.Job.TextSize=12
+  end
+  api.Height=math.max(190,base+#rows*(height+10));if onResize then onResize(api.Height)end
+ end
+ local function render()
+  if destroyed then return end
+  refreshLabel.Text=t(service and service.Busy and'Scanning...'or'Refresh');bestLabel.Text=t('Join Best')
+  status.Text=t(service and service.Status or'Bounty server data is unavailable.')..(service and service.Page and(' · '..service.Page..'/100 · '..tostring(service.Found or 0))or'')
+  if service and service.Busy then return end
+  for _,row in ipairs(rows)do row.Root:Destroy()end;table.clear(rows)
+  for i,entry in ipairs(service and service.Candidates()or{})do
+   local host=new('Frame',parent,{Name='Server_'..i,BackgroundColor3=C(17,17,17),BackgroundTransparency=.1,BorderSizePixel=0})
+   new('UICorner',host,{CornerRadius=UDim.new(0,16)});new('UIStroke',host,{Color=C(65,65,65),Transparency=.4})
+   local title=label(host,'Bounty',compact(entry.Bounty)..' '..t('Bounty'),20)
+   local detail=label(host,'ServerDetails',t('Players')..': '..tostring(entry.Count or'?')..' · '..entry.Region,15);detail.TextColor3=C(155,155,155)
+   local job=label(host,'ServerId',entry.Id,12);job.TextColor3=C(113,113,113)
+   local join=button(host,'Join_'..i,t('Join'),function()adapter.JoinServer(entry.Id)end)
+   rows[#rows+1]={Root=host,Title=title,Detail=detail,Job=job,Join=join}
+  end
+  api.Layout(api.Width)
+ end
+ function api.SetActive(value)api.Active=value==true;if api.Active then render();if service and not service.Busy and #service.Candidates()==0 then service.Refresh()end end end
+ if service then local off=service.OnChanged(function()if api.Active then render()end end);scope.Hooks[#scope.Hooks+1]=off end
+ if locale then local off=locale.OnChanged(function()if api.Active then render()end end);scope.Hooks[#scope.Hooks+1]=off end
+ scope.Hooks[#scope.Hooks+1]=function()destroyed=true end
+ render();return api
+end
+]=====],
+["PilotHelmet"]=[=====[
+return function(scope,onSpeed)
+ local player=game:GetService('Players').LocalPlayer;local rs=game:GetService('ReplicatedStorage');local api={Busy=false,Equipped=false,Status='Waiting for inventory'};local destroyed=false;local last=-math.huge;local pendingRemote=false;local refreshQueued=false;local character;local dataLink;local toolLinks={}
+ local function normalized(s)return tostring(s or''):lower():gsub('[^%a]','')end
+ local function isHelmet(o)return o and normalized(o.Name)=='pilothelmet'end
+ local function equipped()
+  local char=player.Character;local data=player:FindFirstChild('Data');local accessory=data and data:FindFirstChild('LastAccessory')
+  if accessory and normalized(accessory.Value)=='pilothelmet'then return true end
+  for _,o in ipairs(char and char:GetChildren()or{})do if isHelmet(o)and not o:IsA('Tool')then return true end end
+  return false
+ end
+ local function apply(force)local wearing=equipped();if force or api.Equipped~=wearing then api.Equipped=wearing;onSpeed(wearing and 330 or 200)end;return wearing end
+ local function findTool()
+  for _,host in pairs({player.Character,player:FindFirstChild('Backpack')})do for _,o in ipairs(host:GetChildren())do if isHelmet(o)and o:IsA('Tool')then return o end end end
+ end
+ local function request(remote,...)
+  if pendingRemote then return nil,true end
+  local token={};pendingRemote=token;local args=table.pack(...)
+  token.Thread=scope.Task.spawn(function()token.OK,token.Result=pcall(remote.InvokeServer,remote,table.unpack(args,1,args.n));token.Done=true;if pendingRemote==token then pendingRemote=false end end)
+  local at=os.clock();while not token.Done and not destroyed and os.clock()-at<4 do scope.Task.wait(.1)end
+  if not token.Done then
+   local cancelled=token.Thread and pcall(scope.Task.cancel,token.Thread)
+   if cancelled and pendingRemote==token then pendingRemote=false end
+   return nil,true
+  end
+  if token.OK then return token.Result,false end;return nil,false
+ end
+ function api.Refresh(force)
+  force=force==true
+  if destroyed then return end
+  if api.Busy or pendingRemote then if force then refreshQueued=true end;return end
+  if not force and os.clock()-last<10 then return end
+  api.Busy=true;last=os.clock();local original=player.Character
+  scope.Task.spawn(function()
+   local function run()
+    if apply(force)then api.Status='Pilot Helmet equipped';return end
+    local remotes=rs:FindFirstChild('Remotes');local remote=remotes and remotes:FindFirstChild('CommF_')
+    if not remote then api.Status='Inventory service unavailable';return end
+    local inventory,timeout=request(remote,'getInventory');if timeout then api.Status='Inventory request timed out';return end
+    if type(inventory)~='table'then api.Status='Inventory service unavailable';return end
+    local owned=false
+    local entries=type(inventory)=='table'and(inventory.Items or inventory.items or inventory)or{}
+    for _,row in pairs(entries)do if type(row)=='table'and normalized(row.Name)=='pilothelmet'then owned=true;break end end
+    if not owned and not findTool()then api.Status='Pilot Helmet not owned';return end
+    if destroyed or player.Character~=original then return end
+    for _=1,2 do
+     if apply()then api.Status='Pilot Helmet equipped';return end
+     local tool=findTool()
+     if not tool then local _,timed=request(remote,'LoadItem','Pilot Helmet');if timed then api.Status='Helmet load timed out';return end;scope.Task.wait(.3);tool=findTool()end
+     if destroyed or player.Character~=original then return end
+     local hum=original and original:FindFirstChildOfClass('Humanoid')
+     if tool and hum then pcall(function()hum:EquipTool(tool);tool:Activate()end)end
+     local at=os.clock();while not destroyed and player.Character==original and os.clock()-at<2 do if apply()then api.Status='Pilot Helmet equipped';return end;scope.Task.wait(.1)end
+    end
+    api.Status='Helmet equip was not confirmed';apply()
+   end
+   local ok=pcall(run);if not ok then api.Status='Helmet check failed'end
+   api.Busy=false
+   if not destroyed and(player.Character~=original or refreshQueued)then refreshQueued=false;last=-math.huge;scope.Task.delay(.2,function()api.Refresh(true)end)end
+  end)
+ end
+ local function bind(char)
+  character=char;for _,link in ipairs(toolLinks)do link:Disconnect()end;table.clear(toolLinks)
+  if not char then return end
+  toolLinks[#toolLinks+1]=scope:Connect(char.ChildAdded,function()apply()end)
+  toolLinks[#toolLinks+1]=scope:Connect(char.ChildRemoved,function()apply()end)
+  local data=player:FindFirstChild('Data');local field=data and data:FindFirstChild('LastAccessory')
+  if dataLink then dataLink:Disconnect();dataLink=nil end
+  if field then dataLink=scope:Connect(field.Changed,function()apply()end)end
+  apply();last=-math.huge;scope.Task.delay(1,api.Refresh)
+ end
+ scope:Connect(player.CharacterAdded,bind)
+ scope.Hooks[#scope.Hooks+1]=function()destroyed=true;api.Busy=false end
+ bind(player.Character)
+ return api
+end
+]=====],
 ["OneShotRecovery"]=[=====[
 return function(scope,engine)
  local api={Enabled=false};local link;local elapsed=0;local blockedTarget,blockedCharacter,blockedSince;local plane,planeAt=nil,0;local world=workspace
@@ -28,15 +243,23 @@ return function(scope,engine)
   local root=char and char:FindFirstChild('HumanoidRootPart');local hum=char and char:FindFirstChildOfClass('Humanoid')
   local own=game:GetService('Players').LocalPlayer.Character;local ownRoot=own and own:FindFirstChild('HumanoidRootPart');local ownHum=own and own:FindFirstChildOfClass('Humanoid')
   if not shot or shot.Target~=target or shot.Character~=char or os.clock()-shot.At>12 or not root or not hum or hum.Health<=0 or not ownRoot or not ownHum or ownHum.Health<=0 then clear();return end
+  local position=root.Position;local function sane(v)return v.X==v.X and v.Y==v.Y and v.Z==v.Z and math.abs(v.X)<1e7 and math.abs(v.Y)<1e7 and math.abs(v.Z)<1e7 end
+  local displacement=shot.Position and(position-shot.Position).Magnitude or 0
+  local sudden=not sane(position)or(displacement>120 and os.clock()-shot.At<2)
   local level=waterLevel(root,char)
-  if not level or root.Position.Y>=level-15 or(root.Position-ownRoot.Position).Magnitude<=60 then clear();return end
-  if blockedTarget~=target or blockedCharacter~=char then blockedTarget,blockedCharacter,blockedSince=target,char,os.clock();return end
-  if os.clock()-blockedSince<1.5 then return end
+  local underwater=level and position.Y<level-15
+  if not sudden and not underwater then clear();return false end
+  if engine.YinStopMovement then engine.YinStopMovement()end
+  if sudden then blockedTarget,blockedCharacter,blockedSince=target,char,os.clock()-2 end
+  if blockedTarget~=target or blockedCharacter~=char then blockedTarget,blockedCharacter,blockedSince=target,char,os.clock();return true end
+  if os.clock()-blockedSince<.35 then return true end
   if state.Target~=target or not api.OnRecover then return end
   local ok=pcall(api.OnRecover,target)
-  if ok then if state.YinPainMode then state.YinPainShot=nil else state.YinKitShot=nil end;clear();engine.Notify('Target fell below the water and is out of reach. Moving to another target.',false)
+  if ok then if state.YinPainMode then state.YinPainShot=nil else state.YinKitShot=nil end;clear();engine.Notify('One-shot target moved out of reach. Continuing the hunt.',false)
   else blockedSince=os.clock()end
+  return true
  end
+ function api.Check()if api.Enabled then return step()end;return false end
  function api.SetEnabled(value)
   value=value==true;if api.Enabled==value then return end
   api.Enabled=value;clear();elapsed=0
@@ -68,6 +291,7 @@ local combo = 1
 local nextAt = 0
 local lastAt = -math.huge
 local connection = nil
+local lastTool,lastCharacter,lastTarget
 
 
 local function getPainFruit()
@@ -182,6 +406,7 @@ local function step()
     if not targetRoot then return end
     if (targetRoot.Position-myRoot.Position).Magnitude>=PainOneShot.MaxDistance then return end
 
+    if lastTool~=fruit or lastCharacter~=char or lastTarget~=targetRoot then combo=1;nextAt=0;lastAt=-math.huge;lastTool,lastCharacter,lastTarget=fruit,char,targetRoot end
     local now = tick()
     if now < nextAt then return end
     if now - lastAt > 1 then combo = 1 end
@@ -202,11 +427,12 @@ local function step()
     nextAt = now + interval
 
     
+    local attackPosition,attackOrigin=targetRoot.Position,myRoot.CFrame
     local first=pcall(function()remote:FireServer(maxVector, PainOneShot.MaxCombo, false)end)
 
     
     local second=pcall(function()remote:FireServer(fireDirection, firedCombo, true)end)
-    if first and second and PainOneShot.OnHit then PainOneShot.OnHit(targetRoot.Parent)end
+    if first and second and PainOneShot.OnHit then PainOneShot.OnHit(targetRoot.Parent,attackPosition,attackOrigin)end
 
     combo = (firedCombo < PainOneShot.MaxCombo) and (firedCombo + 1) or 1
 end
@@ -214,6 +440,7 @@ end
 function PainOneShot.Start()
     PainOneShot.Stop()
     PainOneShot.Enabled = true
+    lastTool,lastCharacter,lastTarget=nil,nil,nil
     combo = 1
     nextAt = 0
     lastAt = -math.huge
@@ -705,7 +932,29 @@ local catalog={["Main"]={["es"]="Principal",["vi"]="Chính",["pt"]="Principal",[
 ["PvP Unknown"]={["es"]="PvP desconocido",["vi"]="PvP chưa rõ",["pt"]="PvP desconhecido",["fr"]="PvP inconnu"},
 ["Target fell below the water and is out of reach. Moving to another target."]={["es"]="El objetivo cayó bajo el agua y está fuera de alcance. Buscando otro.",["vi"]="Mục tiêu rơi xuống dưới nước và ngoài tầm đánh. Chuyển mục tiêu.",["pt"]="O alvo caiu sob a água e está fora de alcance. Mudando de alvo.",["fr"]="La cible est sous l’eau et hors de portée. Changement de cible."},
 ["Luarmor rejected the script ID format."]={["es"]="Luarmor rechazó el formato del ID del script.",["vi"]="Luarmor từ chối định dạng ID script.",["pt"]="Luarmor rejeitou o formato do ID do script.",["fr"]="Luarmor a rejeté le format de l’identifiant du script."},
-["Luarmor could not find this script for key verification."]={["es"]="Luarmor no encontró este script para verificar claves.",["vi"]="Luarmor không tìm thấy script này để xác minh khóa.",["pt"]="Luarmor não encontrou este script para verificar chaves.",["fr"]="Luarmor n’a pas trouvé ce script pour vérifier les clés."}}
+["Luarmor could not find this script for key verification."]={["es"]="Luarmor no encontró este script para verificar claves.",["vi"]="Luarmor không tìm thấy script này để xác minh khóa.",["pt"]="Luarmor não encontrou este script para verificar chaves.",["fr"]="Luarmor n’a pas trouvé ce script pour vérifier les clés."},
+["Server Browser"]={["es"]="Explorador de servidores",["vi"]="Trình duyệt máy chủ",["pt"]="Lista de servidores",["fr"]="Navigateur de serveurs"},
+["Find servers with higher reported bounty"]={["es"]="Busca servidores con más recompensa registrada",["vi"]="Tìm máy chủ có tiền thưởng được báo cáo cao hơn",["pt"]="Encontre servidores com mais recompensa informada",["fr"]="Trouver des serveurs avec davantage de primes signalées"},
+["Use boats for safe-zone targets."]={["es"]="Usa barcos para objetivos en zona segura.",["vi"]="Dùng thuyền cho mục tiêu trong vùng an toàn.",["pt"]="Use barcos para alvos na zona segura.",["fr"]="Utiliser des bateaux pour les cibles en zone sûre."},
+["Refresh"]={["es"]="Actualizar",["vi"]="Làm mới",["pt"]="Atualizar",["fr"]="Actualiser"},
+["Join Best"]={["es"]="Unirse al mejor",["vi"]="Vào máy chủ tốt nhất",["pt"]="Entrar no melhor",["fr"]="Rejoindre le meilleur"},
+["Join"]={["es"]="Unirse",["vi"]="Tham gia",["pt"]="Entrar",["fr"]="Rejoindre"},
+["Scanning..."]={["es"]="Buscando...",["vi"]="Đang quét...",["pt"]="Buscando...",["fr"]="Recherche..."},
+["Players"]={["es"]="Jugadores",["vi"]="Người chơi",["pt"]="Jogadores",["fr"]="Joueurs"},
+["Refresh to find high-bounty servers."]={["es"]="Actualiza para buscar servidores con más recompensa.",["vi"]="Làm mới để tìm máy chủ có tiền thưởng cao.",["pt"]="Atualize para encontrar servidores com mais recompensa.",["fr"]="Actualisez pour trouver des serveurs avec davantage de primes."},
+["Server service is still responding."]={["es"]="El servicio de servidores aún está respondiendo.",["vi"]="Dịch vụ máy chủ vẫn đang phản hồi.",["pt"]="O serviço de servidores ainda está respondendo.",["fr"]="Le service des serveurs répond encore."},
+["Bounty server data is unavailable."]={["es"]="Los datos de recompensas por servidor no están disponibles.",["vi"]="Dữ liệu tiền thưởng máy chủ không khả dụng.",["pt"]="Os dados de recompensa dos servidores estão indisponíveis.",["fr"]="Les données de primes des serveurs sont indisponibles."},
+["Scanning server pages"]={["es"]="Buscando páginas de servidores",["vi"]="Đang quét các trang máy chủ",["pt"]="Buscando páginas de servidores",["fr"]="Recherche des pages de serveurs"},
+["Servers sorted by reported bounty."]={["es"]="Servidores ordenados por recompensa registrada.",["vi"]="Máy chủ được sắp theo tiền thưởng được báo cáo.",["pt"]="Servidores ordenados pela recompensa informada.",["fr"]="Serveurs classés par primes signalées."},
+["No eligible bounty servers found."]={["es"]="No se encontraron servidores válidos con recompensas.",["vi"]="Không tìm thấy máy chủ tiền thưởng phù hợp.",["pt"]="Nenhum servidor de recompensa elegível encontrado.",["fr"]="Aucun serveur de primes admissible trouvé."},
+["Refresh the server list before joining."]={["es"]="Actualiza la lista de servidores antes de unirte.",["vi"]="Làm mới danh sách máy chủ trước khi tham gia.",["pt"]="Atualize a lista de servidores antes de entrar.",["fr"]="Actualisez la liste des serveurs avant de rejoindre."},
+["A server change is already queued."]={["es"]="Ya hay un cambio de servidor pendiente.",["vi"]="Đã có yêu cầu đổi máy chủ trong hàng đợi.",["pt"]="Uma troca de servidor já está na fila.",["fr"]="Un changement de serveur est déjà en attente."},
+["The selected server is no longer eligible. Refresh the list."]={["es"]="El servidor elegido ya no es válido. Actualiza la lista.",["vi"]="Máy chủ đã chọn không còn phù hợp. Hãy làm mới danh sách.",["pt"]="O servidor selecionado não é mais elegível. Atualize a lista.",["fr"]="Le serveur sélectionné n’est plus admissible. Actualisez la liste."},
+["One-shot target moved out of reach. Continuing the hunt."]={["es"]="El objetivo del One Shot quedó fuera de alcance. Continúa la caza.",["vi"]="Mục tiêu One Shot đã ra ngoài tầm đánh. Tiếp tục săn.",["pt"]="O alvo do One Shot saiu do alcance. Continuando a caça.",["fr"]="La cible du One Shot est hors de portée. La chasse continue."},
+["Server scan failed. Please refresh."]={["es"]="La búsqueda falló. Actualiza la lista.",["vi"]="Quét máy chủ thất bại. Hãy làm mới.",["pt"]="A busca falhou. Atualize a lista.",["fr"]="La recherche a échoué. Actualisez la liste."},
+["Server request timed out. Please refresh."]={["es"]="La solicitud tardó demasiado. Actualiza la lista.",["vi"]="Yêu cầu máy chủ hết thời gian chờ. Hãy làm mới.",["pt"]="A solicitação expirou. Atualize a lista.",["fr"]="La demande a expiré. Actualisez la liste."},
+["No eligible ranked server is available. Retrying the bounty browser."]={["es"]="No hay servidores válidos en la lista. Se volverá a buscar.",["vi"]="Chưa có máy chủ phù hợp trong danh sách. Đang thử lại.",["pt"]="Nenhum servidor elegível na lista. Tentando buscar novamente.",["fr"]="Aucun serveur admissible dans la liste. Nouvelle recherche en cours."},
+["Servers ranked by bounty"]={["es"]="Servidores por recompensa",["vi"]="Máy chủ xếp theo tiền thưởng",["pt"]="Servidores por recompensa",["fr"]="Serveurs classés par prime"}}
 local languages={{Code='en',Name='English'},{Code='es',Name='Español'},{Code='vi',Name='Tiếng Việt'},{Code='pt',Name='Português'},{Code='fr',Name='Français'}}
 local known={en=true,es=true,vi=true,pt=true,fr=true}
 local patterns={
@@ -2932,9 +3181,9 @@ return createBountyEngine()
  
 return function(engine,scope,session,options)
  options=options or{};local player=game:GetService('Players').LocalPlayer;local api={};local activeAt,elapsed=nil,0;local destroyed=false
- local intent='YinBounty-ui-'..player.UserId..'.json';local uiPrefs={GraphicsPreset=false,LowEffects=false,Enabled=false,BoatEnabled=false,BoatType='Dinghy',AntiLava=true,WalkOnWater=true,NoCameraShake=true,TargetTracer=true};local notifying;local helpers
+ local intent='YinBounty-ui-'..player.UserId..'.json';local uiPrefs={GraphicsPreset=false,LowEffects=false,Enabled=false,BoatEnabled=true,BoatType='Dinghy',AntiLava=true,WalkOnWater=true,NoCameraShake=true,TargetTracer=true};local notifying;local helpers
  if type(readfile)=='function'then pcall(function()local raw=readfile(intent);assert(#raw<16384);local saved=game:GetService('HttpService'):JSONDecode(raw);if saved.UserId==player.UserId then
-  uiPrefs.Enabled=saved.Enabled==true;uiPrefs.BoatEnabled=saved.BoatEnabled==true;uiPrefs.BoatType=saved.BoatType=='Miracle'and'Miracle'or'Dinghy'
+  uiPrefs.Enabled=saved.Enabled==true;if type(saved.BoatEnabled)=='boolean'then uiPrefs.BoatEnabled=saved.BoatEnabled end;uiPrefs.BoatType=saved.BoatType=='Miracle'and'Miracle'or'Dinghy'
   for _,key in ipairs({'GraphicsPreset','LowEffects','AntiLava','WalkOnWater','NoCameraShake','TargetTracer'})do if type(saved[key])=='boolean'then uiPrefs[key]=saved[key]end end
   for key,value in pairs(saved.Overrides or{})do if type(value)=='boolean'and type(engine.Settings[key])=='boolean'then engine.Settings[key]=value end end
  end end)end
@@ -2973,9 +3222,9 @@ return function(engine,scope,session,options)
   if not options.Pain then return end
   local wanted=enabled()and engine.State.YinPainMode==true
   if wanted then
-   options.Pain.OnHit=function(character)
+   options.Pain.OnHit=function(character,position,origin)
     local state=engine.State;local target=state.Target
-    if state.Running and state.YinPainMode and target and target.Character==character then state.YinPainShot={Target=target,Character=character,At=os.clock()}end
+    if state.Running and state.YinPainMode and target and target.Character==character then state.YinPainShot={Target=target,Character=character,At=os.clock(),Position=position,Origin=origin}end
    end
    options.Pain.TargetProvider=function()
     local state=engine.State
@@ -2999,6 +3248,7 @@ return function(engine,scope,session,options)
  end
  local function start()
   local mode=validate();engine.State.YinPainMode=mode=='Pain'
+  if options.Helmet then options.Helmet.Refresh(true)end
   engine.SetOption('HealthRetreatEnabled',true);engine.SetOption('MeleeInterval',.25);engine.SetOption('AutoInstinct',true);engine.SetOption('AutoBuso',true)
   if uiPrefs.BoatEnabled then
    local h=boats();h.Coordinator.PreferredBoat=uiPrefs.BoatType;h.Coordinator.SetBoatEnabled(true);h.Coordinator.SetServerHop(engine.Settings.AutoServerHop)
@@ -3052,6 +3302,12 @@ return function(engine,scope,session,options)
   elseif action=='hop'then save();if helpers and helpers.Coordinator.Active then helpers.Coordinator.Hop('Requesting server hop')else engine.Hop()end
   elseif action=='save'then save()
   elseif action=='close'then api.Destroy()end
+ end
+ function api.JoinServer(id)
+  assert(options.Servers and options.Servers.Find(id),'Refresh the server list before joining.')
+  assert(not engine.State.HealthRetreat,'Recover health before changing servers.')
+  assert(not engine.State.HopQueued and not engine.State.JoinRequested,'A server change is already queued.')
+  engine.State.YinHopJob=id;api.Action('hop')
  end
  function api.OnNotify(fn)notifying=fn end
  engine.OnNotify(function(message)
@@ -3167,19 +3423,19 @@ return function(scope,adapter,asset,options)
  minimize=button(header,'Minimize',888,36,44,44,function()api:SetMinimized(true)end);icon(minimize,'minus',8,8,28,.1)
  local body=new('ScrollingFrame',main,{Name='ContentScroll',Position=U(403,121),Size=U(994,611),BackgroundTransparency=1,BorderSizePixel=0,CanvasSize=U(0,611),ScrollingDirection=Enum.ScrollingDirection.Y,ScrollingEnabled=true,Active=true,ScrollBarThickness=2,ScrollBarImageColor3=C(100,100,100),ClipsDescendants=true});api.Body=body
  api.Notice=text(main,'Notice','',403,735,970,20,14,false,muted);api.Notice.TextTransparency=1
- local tabOrder={'Main','Misc','Player List','Settings'}
- local nav={};local mobileNav=frame(main,'MobileNav',16,78,360,44,nil,1)
- local pageInfo={Main={'home','Auto Bounty • Fast • Reliable'},Misc={'misc','Combat and target controls'},Settings={'settings','Movement and saved preferences'},['Player List']={'info','Players in this server'}}
+ local tabOrder={'Main','Misc','Player List','Server Browser','Settings'}
+ local nav={};local mobileNav=new('ScrollingFrame',main,{Name='MobileNav',Position=U(16,78),Size=U(360,44),CanvasSize=U(0,44),ScrollingDirection=Enum.ScrollingDirection.X,ScrollingEnabled=true,Active=true,ScrollBarThickness=2,BackgroundTransparency=1,BorderSizePixel=0,ClipsDescendants=true})
+ local pageInfo={['Server Browser']={'refresh','Servers ranked by bounty'},Main={'home','Auto Bounty • Fast • Reliable'},Misc={'misc','Combat and target controls'},Settings={'settings','Movement and saved preferences'},['Player List']={'info','Players in this server'}}
  for i,name in ipairs(tabOrder)do
   local b=button(sidebar,'Nav_'..name,22,158+(i-1)*76,326,74,function()api:SelectPage(name)end);round(b,19)
-  local stroke=border(b,.9);local im=icon(b,({Main='crosshair',Misc='misc',Settings='settings',['Player List']='info'})[name],35,17,39,.5);local label=text(b,'TabTitle',name,111,15,200,44,25,false,muted)
+  local stroke=border(b,.9);local im=icon(b,({Main='crosshair',Misc='misc',Settings='settings',['Player List']='info',['Server Browser']='refresh'})[name],35,17,39,.5);local label=text(b,'TabTitle',name,111,15,200,44,25,false,muted)
   local bar=frame(b,'ActiveLine',1,11,2,52,1,0);bar.BackgroundColor3=white;bar.Visible=false
   local mb=button(mobileNav,'MobileNav_'..name,0,0,80,44,function()api:SelectPage(name)end);round(mb,13);local ml=text(mb,'Title',name,0,0,80,44,14,true,muted);ml.TextXAlignment=Enum.TextXAlignment.Center
   nav[name]={Button=b,Icon=im,Label=label,Line=bar,Border=stroke,Mobile=mb,MobileLabel=ml}
   scope:Connect(b.MouseEnter,function()if api.Page~=name then tween(b,{BackgroundTransparency=.8},.15)end end)
   scope:Connect(b.MouseLeave,function()if api.Page~=name then tween(b,{BackgroundTransparency=1},.15)end end)
  end
- local pages={};for name in pairs(pageInfo)do pages[name]=new('CanvasGroup',body,{Name=name,Size=U(994,611),BackgroundTransparency=1,Visible=name=='Main'});api.Pages[name]=pages[name]end
+ local pages={};for name in pairs(pageInfo)do pages[name]=new('Frame',body,{Name=name,Size=U(994,611),BackgroundTransparency=1,Visible=name=='Main'});api.Pages[name]=pages[name]end
  local function makeSwitch(parent,key,x,y,w,h)
   local b=button(parent,'Toggle_'..key,x,y,w or 94,h or 58,function()
    local c=api.Controls[key];if c then c:Set(not c.Value)end
@@ -3217,7 +3473,7 @@ return function(scope,adapter,asset,options)
  local resume=row(settings,'Main','ResumeAfterHop','Auto Bounty','Resume automatically after server changes.',68)
  local hop=row(settings,'Main','AutoServerHop','Server Hop','Find a fresh server when targets run out.',150,'refresh')
  local misc=pages.Misc;local miscRows={}
- for i,entry in ipairs({{'GraphicsPreset','Graphics Preset','Reduce scenery detail and request supported FFlags.'},{'LowEffects','Low Effects','Reduce ambient particles and lighting effects.'},{'AutoInstinct','Auto Ken','Enable observation while hunting.'},{'AutoBuso','Auto Haki','Maintain armament during combat.'},{'AutoV3','Auto V3','Use the race skill during combat.'},{'AutoV4','Auto V4','Transform when charge is ready.'},{'KitOneShot','Kitsune One Shot','Use the optional original combo.'},{'ESPEnabled','Player ESP','Show players, health and distance.'},{'AntiSeat','Anti Seat','Avoid seats while hunting.'},{'BoatEnabled','Boat Extraction','Use boats for safe-zone targets. Starts Off.'},{'AntiLava','Anti Lava','Local lava contact and surface protection.'},{'WalkOnWater','Walk on Water','Local support above the water surface.'},{'NoCameraShake','No Camera Shake','Suppress native shake and camera offsets.'},{'TargetTracer','Target Tracer','White line to the current selected target.'}})do miscRows[#miscRows+1]=row(misc,'Misc',entry[1],entry[2],entry[3],86+(i-1)*90);miscRows[#miscRows].Root.Position=U(0,86+(i-1)*90)end
+ for i,entry in ipairs({{'GraphicsPreset','Graphics Preset','Reduce scenery detail and request supported FFlags.'},{'LowEffects','Low Effects','Reduce ambient particles and lighting effects.'},{'AutoInstinct','Auto Ken','Enable observation while hunting.'},{'AutoBuso','Auto Haki','Maintain armament during combat.'},{'AutoV3','Auto V3','Use the race skill during combat.'},{'AutoV4','Auto V4','Transform when charge is ready.'},{'KitOneShot','Kitsune One Shot','Use the optional original combo.'},{'ESPEnabled','Player ESP','Show players, health and distance.'},{'AntiSeat','Anti Seat','Avoid seats while hunting.'},{'BoatEnabled','Boat Extraction','Use boats for safe-zone targets.'},{'AntiLava','Anti Lava','Local lava contact and surface protection.'},{'WalkOnWater','Walk on Water','Local support above the water surface.'},{'NoCameraShake','No Camera Shake','Suppress native shake and camera offsets.'},{'TargetTracer','Target Tracer','White line to the current selected target.'}})do miscRows[#miscRows+1]=row(misc,'Misc',entry[1],entry[2],entry[3],86+(i-1)*90);miscRows[#miscRows].Root.Position=U(0,86+(i-1)*90)end
  local function action(parent,name,x,y,w,callback)
   local b=surface(parent,'Action_'..name,x,y,w,54,15);local hit=button(b,'Button_'..name,0,0,w,54,function()local ok,why=pcall(callback);if not ok then toast(why)end end);local l=text(hit,'Title',name,16,0,w-32,54,19,true);l.TextXAlignment=Enum.TextXAlignment.Center;return b
  end
@@ -3262,6 +3518,10 @@ return function(scope,adapter,asset,options)
   end)
  end
  api.PlayerList=playerList
+ local serverHeight=190
+ local serverUI
+ if options.ServerBrowserFactory then serverUI=options.ServerBrowserFactory(scope,pages['Server Browser'],options.Servers,adapter,locale,function(height)serverHeight=height;if api.Page=='Server Browser'then pages['Server Browser'].Size=U(api.Body.Size.X.Offset,height);api.Body.CanvasSize=U(0,height)end end)end
+ api.ServerBrowser=serverUI
  local pill=new('CanvasGroup',gui,{Name='StatusPill',Size=U(284,42),BackgroundColor3=C(12,12,12),BackgroundTransparency=.06,BorderSizePixel=0,Visible=false,GroupTransparency=0});round(pill,21);border(pill,.34);local pillScale=new('UIScale',pill,{Scale=1});pill.AnchorPoint=V(.5,0);pill.Position=UDim2.new(.5,0,0,18);pill.ZIndex=90;icon(pill,'logo',8,7,28);text(pill,'PillBrand','Yin Hub',44,0,74,42,14,true)
  local dot=frame(pill,'StatusDot',123,17,7,7,4,0);dot.BackgroundColor3=C(197,197,197);local pillText=text(pill,'PillStatus','Ready • 0m',140,0,133,42,13,false,muted)
  button(pill,'Restore or minimize',0,0,284,42,function()api:SetMinimized(not api.Minimized)end);api.Pill=pill
@@ -3270,9 +3530,10 @@ return function(scope,adapter,asset,options)
   self.StartupPending=false;self.IntroVersion=(self.IntroVersion or 0)+1
   if self.Intro then self.Intro.Visible=false end
   if playerList then playerList.SetActive(not self.Minimized and self.Page=='Player List')end
+  if serverUI then serverUI.SetActive(not self.Minimized and self.Page=='Server Browser')end
   pill.Visible=self.Minimized
-  if self.Minimized then pill.GroupTransparency=1;pillScale.Scale=.94;tween(pill,{GroupTransparency=0},.22);tween(pillScale,{Scale=1},.28); tween(main,{GroupTransparency=1},.18);tween(scale,{Scale=self.BaseScale*.96},.2);scope.Task.delay(.2,function()if not self.Destroyed and version==self.Motion then main.Visible=false end end)
-  else self.Dragged=false;main.Position=self.Center;main.Visible=true;main.GroupTransparency=1;scale.Scale=self.BaseScale*.96;tween(main,{GroupTransparency=0},.25);tween(scale,{Scale=self.BaseScale},.32)end
+  if self.Minimized then pill.GroupTransparency=1;pillScale.Scale=.94;tween(pill,{GroupTransparency=0},.22);tween(pillScale,{Scale=1},.28); tween(main,{GroupTransparency=1},.18);tween(main,{Position=self.Center+UDim2.fromOffset(0,-10)},.2);scope.Task.delay(.2,function()if not self.Destroyed and version==self.Motion then main.Visible=false end end)
+  else self.Dragged=false;main.Position=self.Center+UDim2.fromOffset(0,10);main.Visible=true;main.GroupTransparency=1;scale.Scale=self.BaseScale;tween(main,{GroupTransparency=0,Position=self.Center},.25)end
  end
  function api:Sync()
   local snapshot=adapter.Snapshot()
@@ -3294,12 +3555,12 @@ return function(scope,adapter,asset,options)
   local query=search.Text:lower();for _,r in ipairs(rows)do r.Root.Visible=query==''or r.Text:find(query,1,true)~=nil end
  end
  function api:SelectPage(name)
-  if not pages[name]then return end;self.Page=name;if playerList then playerList.SetActive(name=='Player List'and not self.Minimized)end;body.CanvasPosition=V(0,0)
+  if not pages[name]then return end;self.Page=name;if serverUI then serverUI.SetActive(name=='Server Browser'and not self.Minimized)end;if playerList then playerList.SetActive(name=='Player List'and not self.Minimized)end;body.CanvasPosition=V(0,0)
   for page,p in pairs(pages)do p.Visible=page==name end
   for page,n in pairs(nav)do local active=page==name;n.Button.BackgroundColor3=C(40,40,40);n.Button.BackgroundTransparency=active and .24 or 1;n.Border.Transparency=active and .7 or 1;n.Label.TextColor3=active and white or muted;n.Icon.ImageTransparency=active and .03 or .5;n.Line.Visible=active;n.Mobile.BackgroundColor3=C(45,45,45);n.Mobile.BackgroundTransparency=active and .2 or 1;n.MobileLabel.TextColor3=active and white or muted end
   heading.Text=t(name);subtitle.Text=t(pageInfo[name][2]);home.Image=asset(pageInfo[name][1]);if self.Layout then self:Layout()end
   scope.Task.defer(function()if not self.Destroyed and self.Page==name then body.CanvasPosition=V(0,0)end end)
-  local p=pages[name];p.GroupTransparency=1;tween(p,{GroupTransparency=0},.19);visibleRows()
+  local p=pages[name];p.Position=U(0,7);tween(p,{Position=U(0,0)},.19);visibleRows()
  end
  scope:Connect(search:GetPropertyChangedSignal('Text'),function()
   local q=search.Text:lower();if q~=''then for _,r in ipairs(rows)do if r.Text:find(q,1,true)then if api.Page~=r.Page then api:SelectPage(r.Page)end;break end end end;visibleRows()
@@ -3307,31 +3568,31 @@ return function(scope,adapter,asset,options)
  scope:Connect(search.Focused,function()tween(searchBox,{BackgroundTransparency=0},.15)end);scope:Connect(search.FocusLost,function()tween(searchBox,{BackgroundTransparency=.12},.15)end)
  function api:Layout()
   local vp=camera.ViewportSize;local touch=input.TouchEnabled==true;local landscape=touch and vp.X>vp.Y*1.2 and vp.Y<650;local mobile=(vp.X<760 or(touch and vp.X<1100))and not landscape;self.Mobile=mobile;self.Landscape=landscape
-  local width,height=landscape and 980 or 1246,landscape and 500 or 756;self.BaseScale=math.min(vp.X*.77/1246,vp.Y*.84/756,1)
-  if mobile then width=math.min(360,vp.X-48);height=math.min(800,vp.Y-32);self.BaseScale=1 end
+  local width,height=landscape and 860 or 980,landscape and 540 or 756;self.BaseScale=math.min(vp.X*.77/1246,vp.Y*.84/756,1)
+  if mobile then width=math.min(340,vp.X-48);height=math.min(800,vp.Y-32);self.BaseScale=1 end
   local center=mobile and UDim2.fromScale(.5,.5)or UDim2.new(.5,12,.52,0)
   if landscape then local top=54;local available=math.max(220,vp.Y-top-12);self.BaseScale=math.min(vp.X*.9/width,available*.96/height,1);center=UDim2.fromOffset(vp.X/2,top+available/2)end
   self.Center=center
   main.Size=U(width,height);if not self.Dragged then main.Position=center end;scale.Scale=self.BaseScale;sidebar.Visible=not mobile;divider.Visible=not mobile;mobileBrand.Visible=mobile;mobileNav.Visible=mobile
-  sidebar.Size=U(landscape and 220 or 312,height);divider.Position=U(landscape and 219 or 311,0);divider.Size=U(1,height)
-  logo.Position=U(landscape and 18 or 30,34);logo.Size=U(landscape and 46 or 66,landscape and 46 or 66)
-  brand.Position=U(landscape and 78 or 121,landscape and 34 or 39);brand.Size=U(landscape and 132 or 183,36);brand.TextSize=landscape and 18 or 23
-  local byline=sidebar:FindFirstChild('Byline');byline.Position=U(landscape and 78 or 121,landscape and 68 or 77);byline.TextSize=landscape and 18 or 21
-  profile.Position=U(22,height-(landscape and 104 or 126));profile.Size=U(landscape and 176 or 268,landscape and 82 or 98)
-  avatar.Size=U(landscape and 48 or 66,landscape and 48 or 66);avatar.Position=U(landscape and 12 or 20,16)
-  profileName.Position=U(landscape and 68 or 94,landscape and 12 or 19);profileName.Size=U(landscape and 96 or 148,30);profileName.TextSize=landscape and 20 or 23
-  profileSub.Position=U(landscape and 68 or 94,landscape and 43 or 51);profileSub.Size=U(landscape and 96 or 148,24);profileSub.TextSize=landscape and 17 or 19;profile:FindFirstChild('Icon_chevron').Visible=false
-  for i,name in ipairs(tabOrder)do local n=nav[name];n.Button.Position=U(22,(landscape and 130 or 158)+(i-1)*(landscape and 62 or 76));n.Button.Size=U(landscape and 176 or 268,landscape and 58 or 74);n.Icon.Position=U(landscape and 14 or 25,landscape and 12 or 17);n.Icon.Size=U(landscape and 32 or 39,landscape and 32 or 39);n.Label.Position=U(landscape and 62 or 92,landscape and 7 or 15);n.Label.Size=U(landscape and 96 or 166,44);n.Label.TextSize=landscape and 18 or 23;n.Line.Size=U(2,landscape and 36 or 52)end
-  local cw=mobile and width-32 or(landscape and 700 or 874);local ox=mobile and 16 or(landscape and 250 or 343);local by=mobile and 234 or(landscape and 98 or 121);local bh=height-by-(mobile and 14 or 24)
+  sidebar.Size=U(landscape and 200 or 260,height);divider.Position=U(landscape and 199 or 259,0);divider.Size=U(1,height)
+  logo.Position=U(landscape and 18 or 22,34);logo.Size=U(landscape and 42 or 54,landscape and 42 or 54)
+  brand.Position=U(landscape and 68 or 92,landscape and 34 or 39);brand.Size=U(landscape and 126 or 160,36);brand.TextSize=landscape and 16 or 20
+  local byline=sidebar:FindFirstChild('Byline');byline.Position=U(landscape and 68 or 92,landscape and 68 or 77);byline.TextSize=landscape and 16 or 18
+  profile.Position=U(22,height-(landscape and 104 or 126));profile.Size=U(landscape and 156 or 216,landscape and 82 or 98)
+  avatar.Size=U(landscape and 42 or 54,landscape and 42 or 54);avatar.Position=U(landscape and 12 or 20,16)
+  profileName.Position=U(landscape and 64 or 84,landscape and 12 or 19);profileName.Size=U(landscape and 82 or 120,30);profileName.TextSize=landscape and 17 or 20
+  profileSub.Position=U(landscape and 64 or 84,landscape and 43 or 51);profileSub.Size=U(landscape and 82 or 120,24);profileSub.TextSize=landscape and 17 or 19;profile:FindFirstChild('Icon_chevron').Visible=false
+  for i,name in ipairs(tabOrder)do local n=nav[name];n.Button.Position=U(22,(landscape and 130 or 158)+(i-1)*(landscape and 50 or 76));n.Button.Size=U(landscape and 156 or 216,landscape and 46 or 74);n.Icon.Position=U(landscape and 14 or 25,landscape and 7 or 17);n.Icon.Size=U(landscape and 32 or 39,landscape and 32 or 39);n.Label.Position=U(landscape and 56 or 73,landscape and 1 or 15);n.Label.Size=U(landscape and 94 or 134,44);n.Label.TextSize=landscape and 16 or 19;n.Line.Size=U(2,landscape and 30 or 52)end
+  local cw=mobile and width-32 or(landscape and 610 or 664);local ox=mobile and 16 or(landscape and 226 or 290);local by=mobile and 234 or(landscape and 98 or 121);local bh=height-by-(mobile and 14 or 24)
   header.Position=U(mobile and 0 or ox,mobile and 128 or 0);header.Size=U(mobile and width or cw,mobile and 96 or(landscape and 95 or 119))
-  heading.Position=U(mobile and 59 or(landscape and 60 or 79),mobile and 1 or(landscape and 12 or 25));heading.Size=U(mobile and width-85 or 360,46);heading.TextSize=mobile and 25 or(landscape and 30 or 36);subtitle.Visible=not mobile;subtitle.Position=U(landscape and 60 or 79,landscape and 52 or 72);subtitle.TextSize=landscape and 18 or 22;subtitle.Size=U(landscape and 260 or math.min(420,cw-540),30)
+  heading.Position=U(mobile and 59 or(landscape and 53 or 62),mobile and 1 or(landscape and 12 or 25));heading.Size=U(mobile and width-85 or 220,46);heading.TextSize=mobile and 25 or(landscape and 26 or 28);subtitle.Visible=not mobile;subtitle.Position=U(landscape and 53 or 62,landscape and 52 or 72);subtitle.TextSize=landscape and 16 or 18;subtitle.Size=U(landscape and 190 or math.min(240,cw-440),30)
   home.Position=U(mobile and 20 or 7,mobile and 7 or(landscape and 17 or 29));home.Size=U(mobile and 27 or(landscape and 38 or 50),mobile and 27 or(landscape and 38 or 50))
   close.Parent=mobile and mobileBrand or header;minimize.Parent=mobile and mobileBrand or header
   close.Position=U(mobile and width-49 or cw-42,mobile and 17 or(landscape and 25 or 36));minimize.Position=U(mobile and width-91 or cw-106,mobile and 17 or(landscape and 25 or 36));close.Size=U(38,44);minimize.Size=U(38,44)
   mobileBrand.Size=U(width,74);mobileName.TextSize=width<300 and 14 or(width<340 and 17 or 21);mobileName.Size=U(width-176,27)
-  mobileNav.Size=U(width-32,44);for i,name in ipairs(tabOrder)do local n=nav[name];local nw=(width-32-18)/4;n.Mobile.Position=U((i-1)*(nw+6),0);n.Mobile.Size=U(nw,44);n.MobileLabel.Size=U(nw,44);n.MobileLabel.TextSize=mobile and 12 or 14 end
-  searchBox.Position=U(mobile and 16 or(landscape and cw-400 or cw-445),mobile and 48 or(landscape and 20 or 27));searchBox.Size=U(mobile and cw or(landscape and 270 or 318),mobile and 48 or(landscape and 58 or 68));search.Position=U(mobile and 50 or 66,0);search.Size=U(mobile and cw-66 or(landscape and 194 or 232),mobile and 48 or(landscape and 58 or 68));search.TextSize=mobile and 17 or 22;searchIcon.Position=U(mobile and 15 or 21,mobile and 12 or(landscape and 14 or 19));searchIcon.Size=U(mobile and 24 or 29,mobile and 24 or 29)
-  body.Position=U(ox,by);body.Size=U(cw,bh);for name,p in pairs(pages)do p.Size=U(cw,({Main=mobile and 583 or(landscape and 519 or 611),Misc=1426,Settings=810,['Player List']=playerListHeight})[name])end
+  mobileNav.Size=U(width-32,44);for i,name in ipairs(tabOrder)do local n=nav[name];local nw=math.max(92,(width-32-24)/5);n.Mobile.Position=U((i-1)*(nw+6),0);n.Mobile.Size=U(nw,44);n.MobileLabel.Size=U(nw,44);n.MobileLabel.TextSize=mobile and 12 or 14 end;mobileNav.CanvasSize=U(#tabOrder*98-6,44)
+  searchBox.Position=U(mobile and 16 or(landscape and cw-365 or cw-375),mobile and 48 or(landscape and 20 or 27));searchBox.Size=U(mobile and cw or(landscape and 245 or 264),mobile and 48 or(landscape and 58 or 68));search.Position=U(mobile and 50 or 66,0);search.Size=U(mobile and cw-66 or(landscape and 169 or 188),mobile and 48 or(landscape and 58 or 68));search.TextSize=mobile and 17 or 22;searchIcon.Position=U(mobile and 15 or 21,mobile and 12 or(landscape and 14 or 19));searchIcon.Size=U(mobile and 24 or 29,mobile and 24 or 29)
+  body.Position=U(ox,by);body.Size=U(cw,bh);for name,p in pairs(pages)do p.Size=U(cw,({Main=mobile and 583 or(landscape and 519 or 611),Misc=1426,Settings=810,['Player List']=playerListHeight,['Server Browser']=serverHeight})[name])end
   hero.Size=U(cw,mobile and 156 or(landscape and 125 or 159));heroIcon.Position=U(mobile and 16 or 26,mobile and 19 or 28);heroIcon.Size=U(mobile and 64 or 106,mobile and 64 or 106);local hi=heroIcon:FindFirstChild('Icon_crosshair');hi.Position=U(mobile and 12 or 23,mobile and 12 or 23);hi.Size=U(mobile and 40 or 60,mobile and 40 or 60)
   heroTitle.Position=U(mobile and 96 or 156,mobile and 17 or 41);heroTitle.Size=U(mobile and cw-112 or cw-270,42);heroTitle.TextSize=mobile and(cw<270 and 20 or 23)or 30
   heroSub.Position=U(mobile and 96 or 156,mobile and 54 or 88);heroSub.Size=U(mobile and cw-113 or cw-270,mobile and 36 or 34);heroSub.TextSize=mobile and 12 or 22;heroSub.TextWrapped=mobile
@@ -3372,7 +3633,8 @@ return function(scope,adapter,asset,options)
   skip.Position=U(0,1356);skip.Size=U((cw-12)/2,54);changeServer.Position=U((cw+12)/2,1356);changeServer.Size=skip.Size
   for _,b in ipairs({skip,changeServer,save})do local hit=b:FindFirstChildWhichIsA('TextButton');hit.Size=UDim2.fromScale(1,1);local title=hit:FindFirstChild('Title');title.Size=UDim2.new(1,-32,1,0)end;save.Size=U(cw,54)
   if playerList then playerList.Layout(cw)end
-  local heights={Main=mobile and 583 or(landscape and 519 or 611),Misc=1426,Settings=810,['Player List']=playerListHeight};body.CanvasSize=U(0,heights[self.Page])
+  if serverUI then serverUI.Layout(cw)end
+  local heights={Main=mobile and 583 or(landscape and 519 or 611),Misc=1426,Settings=810,['Player List']=playerListHeight,['Server Browser']=serverHeight};body.CanvasSize=U(0,heights[self.Page])
   api.Notice.Position=U(ox,height-23);api.Notice.Size=U(cw,20)
   pill.Position=UDim2.new(.5,0,0,(mobile and vp.X<600)and 80 or 18);pill.Size=U(math.min(284,vp.X-32),42);pill.Visible=self.Minimized
  end
@@ -3396,7 +3658,7 @@ return function(scope,adapter,asset,options)
  scope.Task.delay(.55,function()if api.Destroyed or not api.StartupPending then return end;tween(intro,{GroupTransparency=1},.18)end)
  scope.Task.delay(.75,function()
   if api.Destroyed or not api.StartupPending then return end
-  intro.Visible=false;main.Visible=true;main.GroupTransparency=1;scale.Scale=api.BaseScale*.97;tween(main,{GroupTransparency=0},.28);tween(scale,{Scale=api.BaseScale},.32)
+  intro.Visible=false;main.Visible=true;main.GroupTransparency=1;scale.Scale=api.BaseScale;main.Position=api.Center+UDim2.fromOffset(0,10);tween(main,{GroupTransparency=0,Position=api.Center},.28)
   scope.Task.delay(1.78,function()if not api.Destroyed and api.StartupPending and not api.Minimized then api:SetMinimized(true)end end)
  end)
  if locale then local unsubscribe=locale.OnChanged(function()if not api.Destroyed then api:Sync()end end);scope.Hooks[#scope.Hooks+1]=unsubscribe end
@@ -3729,12 +3991,18 @@ local function owner(boat)
  return value
 end
 local function belongs(value)return value==player or value==player.Name or value==player.UserId or tostring(value)==tostring(player.UserId)end
-local function ownedBoat()
- local _,h=body(player);local boats=folder()
+local function ownedBoat(anchor)
+ local _,h,root=body(player);local boats=folder();anchor=anchor or(root and root.Position)
+ local best,distance
  for _,boat in ipairs(boats and boats:GetChildren()or{})do
-  local selected=not(api.StrictBoatType or api.BoatType=='Beast Hunter')or normalized(boat.Name)==normalized(boatName(api.BoatType))
-  if selected and boat:IsA('Model')and driver(boat)and(not driver(boat).Occupant or driver(boat).Occupant==h)and(belongs(owner(boat))or(h and h.SeatPart and h.SeatPart:IsDescendantOf(boat)))then return boat end
+  local seat=driver(boat);local selected=not(api.StrictBoatType or api.BoatType=='Beast Hunter')or normalized(boat.Name)==normalized(boatName(api.BoatType))
+  if selected and boat:IsA('Model')and seat and(not seat.Occupant or seat.Occupant==h)and(belongs(owner(boat))or(h and h.SeatPart and h.SeatPart:IsDescendantOf(boat)))then
+   if h and h.SeatPart==seat then return boat end
+   local delta=anchor and seat.Position-anchor;local d=delta and Vector3.new(delta.X,0,delta.Z).Magnitude or math.huge
+   if d<=1300 and(not distance or d<distance)then best,distance=boat,d end
+  end
  end
+ return best
 end
  
  
@@ -3786,7 +4054,8 @@ local function nextDock(op,root)
  local chosen,distance
  for _,point in ipairs(points)do
   local d=horizontalDistance(point[2],anchor)
-  if not failed(point[2])and(not distance or d<distance)then chosen,distance=point,d end
+  local localRoute=not op.PrimaryDock or horizontalDistance(point[2],op.PrimaryDock)<=dockDiscoveryRadius*2
+  if localRoute and not failed(point[2])and(not distance or d<distance)then chosen,distance=point,d end
  end
  return chosen
 end
@@ -3978,8 +4247,8 @@ local function travelHold(op,root)
  trackNoclip(op,player.Character)
 end
 local function seekDealer(op,root)
- local point=nextDock(op,root);assert(point,'No compatible dealer appeared at the checked docks. Try again after the map finishes loading.')
- op.Dock=point;op.DockArrivedAt=nil;op.Dealer=nil
+ local point=nextDock(op,root);assert(point,'The nearby dock is unavailable; cancelling this route instead of travelling to a distant island.')
+ op.PrimaryDock=op.PrimaryDock or point[2];op.Dock=point;op.DockArrivedAt=nil;op.Dealer=nil
  if point.Root and point.Root.Parent then
   op.Dealer=point.Root
   phase(op,'Dealer','Travelling to '..point[1]..' nearest the pickup zone',math.max(30,(root.Position-point.Root.Position).Magnitude/api.Speed+15))
@@ -4092,7 +4361,7 @@ local function step(op,dt)
   end
  elseif op.Phase=='Purchase'then
    
-  local boat=ownedBoat()
+  local boat=ownedBoat(op.Dealer and op.Dealer.Position or root.Position)
   if boat then prepareBoat(op,boat);return end
   if not op.PurchaseDone then return end
   assert(op.PurchaseOK,'Boat request failed: '..tostring(op.PurchaseResult))
@@ -4216,10 +4485,10 @@ function api.Start()
  assert(not api.Active,'A boat workflow is already active.');local ok,why=api.CanStart();assert(ok,why)
  generation+=1;local op={Generation=generation,Character=player.Character,RequestedType=boatName(api.BoatType),Before={},Tried={},Saved={},Captured={},Reserved={},DocksVisited={},WaterFloor=waterFloor()};operation=op;api.Active=true;api.Completed=0;api.LastPassengers={}
  for _,boat in ipairs(folder()and folder():GetChildren()or{})do op.Before[boat]=true end
- local boat=ownedBoat()
  local _,hum,root=body(player)
  local target,zone=pickTarget(op)
  op.PickupTarget=target;op.PickupCharacter=target and target.Character;op.PickupZone=zone;op.RouteAnchor=zone and zone.Position or root.Position
+ local boat=ownedBoat(op.RouteAnchor)
  op.Humanoid=hum
  local stateOK,seating=pcall(hum.GetStateEnabled,hum,Enum.HumanoidStateType.Seated)
  if stateOK then op.SeatingOriginal=seating end
@@ -4614,6 +4883,8 @@ end
 local Scope=compile(sources.Scope,'YinScope')()
 local uiScope,engineScope,espScope,protectionScope,cameraScope,tracerScope=Scope.new(),Scope.new(),Scope.new(),Scope.new(),Scope.new(),Scope.new()
 local boatScopes={}
+local serverScope=Scope.new()
+local servers=compile(sources.ServerBrowser,'YinServerBrowser')()(serverScope)
 local function recreate()
  local function serialize(value)
   if type(value)=='table'then local items={};for key,item in pairs(value)do items[#items+1]='['..string.format('%q',key)..']='..serialize(item)end;return'{'..table.concat(items,',')..'}'end
@@ -4661,7 +4932,7 @@ session.YinBountyResumeTeam=nil
 local boatHelpers
 assert(type(getfenv)=='function','Yin startup: getfenv is unavailable')
 local original=getfenv()
-local env=setmetatable({Instance={new=function(kind,parent)return engineScope:New(kind,parent)end},Scope=engineScope,task=engineScope.Task,_G=private,getgenv=function()return private end,WinterSoulBootstrapURL=cache,YinResumeAvailable=not protectedMode or protectedCache~=nil,YinContinueCombat=function(who)return boatHelpers and boatHelpers.Coordinator.CanContinueCombat(who)==true or false end}, {__index=original})
+local env=setmetatable({Instance={new=function(kind,parent)return engineScope:New(kind,parent)end},Scope=engineScope,task=engineScope.Task,_G=private,getgenv=function()return private end,WinterSoulBootstrapURL=cache,YinServerVisited=servers.MarkVisited,YinServerCandidates=function(active)return servers.ForHop(active)end,YinOneShotGuard=function()return session.YinBountyApp and session.YinBountyApp.Recovery and session.YinBountyApp.Recovery.Check()end,YinResumeAvailable=not protectedMode or protectedCache~=nil,YinContinueCombat=function(who)return boatHelpers and boatHelpers.Coordinator.CanContinueCombat(who)==true or false end}, {__index=original})
 local function namespaced(fn)
  if type(fn)~='function'then return end
  return function(path,...)return fn(path:gsub('^SweetBounty','YinBounty'):gsub('^WinterSoul%-Kit','YinBounty-Kit'),...)end
@@ -4686,7 +4957,8 @@ cancelServerHop()]==])
 replaceEngine([==[if STATE.HopQueued or STATE.WaitingToHop then return end]==],[==[if STATE.HopQueued or STATE.WaitingToHop or STATE.HealthRetreat then return end]==])
 replaceEngine([==[if not STATE.Running or not Settings.AutoServerHop or STATE.HopQueued then return false end]==],[==[if not STATE.Running or not Settings.AutoServerHop or STATE.HopQueued or STATE.HealthRetreat then return false end]==])
 replaceEngine([==[cancelHealthRetreat();smartHop(true)]==],[==[if not STATE.HealthRetreat then smartHop(true)end ]==])
-replaceEngine([==[controller.TryV4=tryActivateV4]==],[==[controller.HealthRetreatTick=healthRetreatTick
+replaceEngine([==[controller.TryV4=tryActivateV4]==],[==[controller.YinStopMovement=cleanupMovement
+controller.HealthRetreatTick=healthRetreatTick
 controller.TryV4=tryActivateV4]==])
 replaceEngine([==[local temporary=char and char:FindFirstChild('TempSafeZone')]==],[==[local temporary=(char and char:FindFirstChild('TempSafeZone'))or who:FindFirstChild('TempSafeZone')]==])
 replaceEngine([==[local transient=unavailable or(temporary and(not temporary:IsA('BoolValue')or temporary.Value==true))]==],[==[local transient=unavailable or(temporary and(not temporary:IsA('BoolValue')or temporary.Value==true))or(char and char:GetAttribute('TempSafeZone')==true)or who:GetAttribute('TempSafeZone')==true or(char and char:GetAttribute('DimensionSpawned')==true and char:GetAttribute('DimensionCancel')==false)]==])
@@ -4709,7 +4981,21 @@ performance.Flags(Settings.GraphicsFlags)]==],[==[Settings.LowEffects=false;Sett
 performance.Effects(false)
 performance.Flags(false)]==])
 replaceEngine([==[combo=firedCombo<5 and firedCombo+1 or 1]==],[==[combo=firedCombo<5 and firedCombo+1 or 1
-if first and second then STATE.YinKitShot={Target=target,Character=target.Character,At=os.clock()}end]==])
+if first and second then STATE.YinKitShot={Target=target,Character=target.Character,At=os.clock(),Position=attackPosition,Origin=attackOrigin}end]==])
+replaceEngine("TweenSpeed      = 185,","TweenSpeed      = 200,")
+replaceEngine("Settings.ESPEnabled = false","Settings.ESPEnabled = true")
+replaceEngine("local function mainLoop()","local function mainLoop()\nif type(YinOneShotGuard)=='function'and YinOneShotGuard()then return end")
+replaceEngine("local function add(id,count,capacity)","local function add(id,count,capacity,bounty)")
+replaceEngine("seen[id]=true;candidates[#candidates+1]={Id=id,Count=count or 0}","seen[id]=true;candidates[#candidates+1]={Id=id,Count=count or 0,Bounty=tonumber(bounty)or 0}")
+replaceEngine("if frame then\nlocal enabled,visible,position=screen.Enabled,frame.Visible,frame.Position","local selectedJob=STATE.YinHopJob;STATE.YinHopJob=nil\nif selectedJob then add(selectedJob)elseif type(YinServerCandidates)=='function'then\nlocal ranked=YinServerCandidates(active);for _,row in ipairs(ranked)do add(row.Id,row.Count,row.Capacity,row.Bounty)end\nend\nif frame and #candidates==0 and not selectedJob and type(YinServerCandidates)~='function'then\nlocal enabled,visible,position=screen.Enabled,frame.Visible,frame.Position")
+replaceEngine("if #candidates==0 and browser and browser:IsA('RemoteFunction')then","if #candidates==0 and not selectedJob and type(YinServerCandidates)~='function'and browser and browser:IsA('RemoteFunction')then")
+replaceEngine("table.sort(candidates,function(a,b)return a.Count>b.Count end)","table.sort(candidates,function(a,b)if a.Bounty~=b.Bounty then return a.Bounty>b.Bounty end;return a.Count>b.Count end)")
+replaceEngine("local first=pcall(function()remote:FireServer(maxVector,5,false)end)","local attackPosition,attackOrigin=targetRoot.Position,root.CFrame\nlocal first=pcall(function()remote:FireServer(maxVector,5,false)end)")
+replaceEngine("if #candidates==0 then\nlocal cursor","if #candidates==0 and not selectedJob then\nlocal cursor")
+replaceEngine("if #candidates==0 then\nrecordLog('Hop','No filtered destinations found. Using Roblox public matchmaking.')","if #candidates==0 then\nif selectedJob then Notify('The selected server is no longer eligible. Refresh the list.',false);return false end\nrecordLog('Hop','No filtered destinations found. Using Roblox public matchmaking.')")
+replaceEngine("hopVisited[candidate.Id]=tick();expectedJob=candidate.Id;hopStarted,hopFailure=false,nil","hopVisited[candidate.Id]=tick();if type(YinServerVisited)=='function'then YinServerVisited(candidate.Id)end;expectedJob=candidate.Id;hopStarted,hopFailure=false,nil")
+replaceEngine("if #candidates==0 and not selectedJob then\nlocal cursor","if #candidates==0 and not selectedJob and type(YinServerCandidates)=='function'then Notify('No eligible ranked server is available. Retrying the bounty browser.',false);return false end\nif #candidates==0 and not selectedJob then\nlocal cursor")
+replaceEngine("recordLog('Hop',tostring(#candidates)..' eligible destinations found.')","recordLog('Hop',tostring(#candidates)..' ranked destinations found; highest reported bounty first.')")
 local engine=compile(engineSource,'YinOriginalKit',env)()
 local function currentTarget()
  if boatHelpers and boatHelpers.Coordinator.Active then return boatHelpers.Coordinator.GetTarget()end
@@ -4735,12 +5021,16 @@ local recovery=compile(sources.OneShotRecovery,'YinOneShotRecovery')()(recoveryS
 local pain=compile(sources.Pain,'YinPain')()(painScope)
 local performance=compile(sources.Performance,'YinPerformance')()(performanceScope)
 local i18n=compile(sources.I18n,'YinLanguages')().new()
-local adapter=compile(sources.App,'YinAdapter')()(engine,engineScope,session,{Recovery=recovery,Pain=pain,Performance=performance,I18n=i18n,ESP=esp,Tracer=tracer,Protection=protection,NoShake=noShake,GetBoats=getBoats})
+if engine.Settings.TweenSpeed==185 or engine.Settings.TweenSpeed==330 then engine.SetOption('TweenSpeed',200)end
+local helmetScope=Scope.new()
+local helmet=compile(sources.PilotHelmet,'YinPilotHelmet')()(helmetScope,function(speed)if boatHelpers and boatHelpers.Coordinator.Active then boatHelpers.Coordinator.SetPreference('TweenSpeed',speed)else engine.SetOption('TweenSpeed',speed)end end)
+local adapter=compile(sources.App,'YinAdapter')()(engine,engineScope,session,{Servers=servers,Helmet=helmet,Recovery=recovery,Pain=pain,Performance=performance,I18n=i18n,ESP=esp,Tracer=tracer,Protection=protection,NoShake=noShake,GetBoats=getBoats})
 local uiOptions=table.clone(session.YinBountyConfig or{});uiOptions.I18n=i18n;uiOptions.PlayerListFactory=compile(sources.PlayerList,'YinPlayerList')()
+uiOptions.ServerBrowserFactory=compile(sources.ServerBrowserUI,'YinServerBrowserUI')();uiOptions.Servers=servers
 local ui=compile(sources.UI,'YinUI')()(uiScope,adapter,asset,uiOptions)
 adapter.OnNotify(function(message)ui.Notify(message)end)
-uiScope.Hooks[#uiScope.Hooks+1]=function()adapter.Destroy();recoveryScope:Destroy();painScope:Destroy();performanceScope:Destroy();espScope:Destroy();protectionScope:Destroy();cameraScope:Destroy();tracerScope:Destroy();for _,owned in ipairs(boatScopes)do owned:Destroy()end;if session.YinBountyApp==ui then session.YinBountyApp=nil end end
-ui.Recovery=recovery;ui.Pain=pain;ui.Performance=performance;ui.Engine=engine;ui.Adapter=adapter;ui.ESP=esp;ui.Protection=protection;ui.NoShake=noShake;ui.Tracer=tracer;ui.GetBoatHelpers=function()return boatHelpers end
+uiScope.Hooks[#uiScope.Hooks+1]=function()adapter.Destroy();serverScope:Destroy();helmetScope:Destroy();recoveryScope:Destroy();painScope:Destroy();performanceScope:Destroy();espScope:Destroy();protectionScope:Destroy();cameraScope:Destroy();tracerScope:Destroy();for _,owned in ipairs(boatScopes)do owned:Destroy()end;if session.YinBountyApp==ui then session.YinBountyApp=nil end end
+ui.Servers=servers;ui.Helmet=helmet;ui.Recovery=recovery;ui.Pain=pain;ui.Performance=performance;ui.Engine=engine;ui.Adapter=adapter;ui.ESP=esp;ui.Protection=protection;ui.NoShake=noShake;ui.Tracer=tracer;ui.GetBoatHelpers=function()return boatHelpers end
 session.YinBountyApp=ui
 if protectedMode and type(protected.OnReady)=='function'then pcall(protected.OnReady,ui)end
 adapter.Resume()
@@ -4748,9 +5038,9 @@ return ui
 ]=====]
 local yinCompiler=loadstring
 if type(yinCompiler)~='function'and type(getgenv)=='function'then yinCompiler=getgenv().loadstring end
-assert(type(yinCompiler)=='function','[YIN-A2D2-05] loadstring is unavailable in this execution environment')
+assert(type(yinCompiler)=='function','[YIN-A2D2-08] loadstring is unavailable in this execution environment')
 local yinCompiled,yinEntry,yinCompileError=pcall(yinCompiler,boot,'YinBoot')
-assert(yinCompiled and type(yinEntry)=='function','[YIN-A2D2-05] bootstrap compile failed: '..tostring(yinCompiled and yinCompileError or yinEntry))
+assert(yinCompiled and type(yinEntry)=='function','[YIN-A2D2-08] bootstrap compile failed: '..tostring(yinCompiled and yinCompileError or yinEntry))
 local yinStarted,yinResult=pcall(yinEntry,sources,boot)
-if not yinStarted then error('[YIN-A2D2-05] startup failed: '..tostring(yinResult),0)end
+if not yinStarted then error('[YIN-A2D2-08] startup failed: '..tostring(yinResult),0)end
 return yinResult
